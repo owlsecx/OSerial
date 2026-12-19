@@ -10,26 +10,20 @@ the licenses below.** Those licenses apply only to the third-party components
 named here.
 
 - Tool binary: `OSerial`
-- SHA-256: `92546b017d03f436d6b377ef614404a715a6d7d9fadbd18254de4f0746d7f3f1`
+- SHA-256: `2feed36f7dc9d899c2264fc8ab7b9f284cdeee7f24e94526464adb828899398a`
 - Bundled interpreter: CPython 3.11 (PSF License)
-- Generated: 2026-11-24
+- Generated: 2026-12-19
 - Machine-readable inventory: see `SBOM.cdx.json` in this repository
 
 ## Components
-
-This tool bundles **no third-party Python packages**. It uses only the Python
-standard library and the CPython interpreter.
 
 | Component | Version | License |
 |---|---|---|
 | CPython | 3.11 | PSF-2.0 |
 | Python standard library | 3.11 | PSF-2.0 |
 
-The CPython interpreter and standard library are distributed under the Python
-Software Foundation License. Full text: <https://docs.python.org/3/license.html>
+Shared system libraries from Debian (for example `libssl.so.3`, `libz`, `libbz2`) are bundled unmodified by PyInstaller and are governed by their own licenses as shipped by the Debian project. Neither `libreadline` nor OpenSSL 1.1.1 is bundled.
 
-Shared system libraries from Debian (for example `libssl`, `libz`, `libbz2`)
-are bundled unmodified by PyInstaller. Each is governed by its own license as
-shipped by the Debian project; see `/usr/share/doc/<package>/copyright` in
-Debian, or the Debian source packages for the exact versions listed in
-`SBOM.cdx.json`.
+---
+
+## Full license texts
