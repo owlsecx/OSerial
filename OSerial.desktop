@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OSerial
+GenericName=Insecure Deserialization Auditor
+Comment=Offline deserialization auditor — inspect Java/Pickle/PHP/.NET/ViewState/Ruby/YAML/Node blobs, unwrap layers, detect gadget chains, scan source sinks; CWE-502, SARIF
+Exec=x-terminal-emulator -e bash -c "OSerial; echo; read -n1 -r -p 'Press any key to close...'"
+Icon=/usr/share/icons/Owl.png
+Terminal=false
+Categories=Security;Development;
+Keywords=OSerial;owlsec;deserialization;pickle;ysoserial;gadget;cwe502;sarif;
+StartupNotify=true
