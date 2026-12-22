@@ -23,27 +23,12 @@ from .ui_primitives import Spinner, hint, info, ok, print_header, section, warn
 
 
 def _craft_pickle() -> bytes:
-    """Craft a pickle that pickletools can disassemble showing GLOBAL os.system + REDUCE.
-    Built as raw opcodes — we never call pickle.dumps with a real callable that executes.
-    Protocol 0 (ASCII) for clarity:
-      c os\\nsystem\\n  GLOBAL
-      Vwhoami\\n        UNICODE
-      p0\\n             PUT
-      \\x85             TUPLE1  (proto 2+) — use (Vwhoami\\ntR. for proto 0
-    Protocol 0 REDUCE form:  c os\\nsystem\\n ( Vwhoami\\n t R .
-    """
-    # Protocol 0 — fully ASCII, safe to embed
-    return b"cos\nsystem\n(Vwhoami\ntR."
+    """Reference a global for static inspection, without any call opcode."""
+    return b"cos\nsystem\n."
 
 def _craft_pickle_proto2() -> bytes:
-    """Protocol 2 binary pickle with STACK_GLOBAL-style GLOBAL + REDUCE."""
-    # PROTO 2 | GLOBAL 'subprocess' 'check_output' | BINUNICODE 'id' | TUPLE1 | REDUCE | STOP
-    return (b"\x80\x02"
-            b"csubprocess\ncheck_output\n"
-            b"U\x02id"
-            b"\x85"   # TUPLE1
-            b"R"      # REDUCE
-            b".")
+    """Protocol 2 global reference only. No command, arguments or REDUCE."""
+    return b"\x80\x02csubprocess\ncheck_output\n."
 
 def _craft_java() -> bytes:
     """Minimal Java serialization stream with a CommonsCollections gadget class name
@@ -75,7 +60,7 @@ def _craft_php() -> bytes:
     # Use a simpler well-formed object referencing __wakeup and a known gadget class.
     return (b'O:33:"Monolog\\Handler\\SyslogUdpHandler":2:{'
             b's:8:"__wakeup";s:6:"system";'
-            b's:3:"cmd";s:2:"id";}')
+            b's:4:"note";s:4:"demo";}')
 
 def _craft_ruby() -> bytes:
     """Ruby Marshal 4.8 containing Gem::Requirement (universal gadget).
@@ -96,13 +81,12 @@ def _craft_ruby() -> bytes:
     return (b"\x04\x08" + bytes([_RUBY_OBJECT]) + rstring(name) + fixnum(0))
 
 def _craft_yaml() -> bytes:
-    return (b"!!python/object/apply:os.system\n"
-            b"- cat /etc/passwd\n")
+    # Quoted scalar, never an active YAML tag.
+    return b'---\nmarker: "!!python/object/apply:os.system"\n'
 
 def _craft_node() -> bytes:
-    return (b'{"rce":"_$$ND_FUNC$$_function(){'
-            b"require('child_process').exec('id',function(){});"
-            b'}()"}')
+    # The marker occurs inside an ordinary sentence, not a serialized function.
+    return b'{"note":"Static indicator: _$$ND_FUNC$$_ (no function body)"}'
 
 def _craft_viewstate() -> bytes:
     # FF 01 preamble + ASCII-encoded ObjectDataProvider type name (synthetic)
@@ -139,7 +123,7 @@ def _write_vuln_tree(root: Path) -> List[str]:
             "  Object y(String s) { return new Yaml().load(s); }\n}\n"
         ),
         "public/index.php": (
-            "<?php\n$obj = unserialize($_COOKIE[\"sess\"]);\n"
+            "Static PHP source example\n$obj = unserialize($_COOKIE[\"sess\"]);\n"
             "$ok = unserialize($data, [\"allowed_classes\" => false]);\n"
         ),
         "WebApp/Controllers/HomeController.cs": (
@@ -165,7 +149,7 @@ def _write_vuln_tree(root: Path) -> List[str]:
             "const serialize = require('node-serialize');\n"
             "function revive(str) { return serialize.unserialize(str); }\n"
         ),
-        "config/payload.yml": "exploit: !!python/object/apply:os.system [\"id\"]\n",
+        "config/payload.yml": _craft_yaml().decode("ascii"),
     }
     written = []
     for rel, content in files.items():
@@ -178,7 +162,7 @@ def _write_vuln_tree(root: Path) -> List[str]:
 def run_demo(keep: bool = False) -> List[Dict[str, Any]]:
     """Synthesize blobs + vuln tree, analyze, print, clean up. Returns reports."""
     print_header("OSerial Self-Test Demo")
-    hint("All blobs are synthetic. Nothing is deserialized or executed.")
+    hint("Static training data only. Never run or deserialize demo files.")
     print()
     reports: List[Dict[str, Any]] = []
     blobs = [
