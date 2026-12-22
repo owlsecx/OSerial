@@ -8,7 +8,7 @@ version = "1.0"
 description = "Insecure Deserialization Auditor — offline, static analysis of serialized blobs (Java, Python pickle, PHP, .NET/ViewState, Ruby, YAML, JSON-poly, node-serialize) with layer unwrapping, gadget-chain detection and a source-code sink scanner across Python/Java/PHP/C#/Ruby/JS/Go; grades A+…F with CWE-502 + MITRE tags and TXT/MD/JSON/CSV/SARIF export. Never deserializes untrusted data"
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "GPL-3.0" }
+license = { text = "GPL-3.0-only" }
 authors = [{ name = "khaled.s.haddad" }]
 keywords = ["deserialization", "pickle", "ysoserial", "gadget-chain", "cwe-502", "audit", "security", "sarif", "owlsec"]
 classifiers = [
