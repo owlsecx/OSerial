@@ -7,12 +7,13 @@ import json
 import sys
 
 from .identity_constants import __edition__, __version__
-from .blob_orchestrator import analyze_blob, load_blob_input
+from .accepted import load_accepted, split_accepted
+from .blob_orchestrator import analyze_blob, blob_size, load_blob_input
 from .colour_design_system import set_no_color
-from .config import CONFIG
+from .config import CONFIG, CONFIG_PROBLEMS
 from .demo_selftest import run_demo
-from .exports import _EXPORTERS, format_report
-from .finding_model import SEVERITIES, _SEV_RANK, filter_findings, finding, sev_at_least, sev_label
+from .exports import _EXPORTERS, format_for, format_report
+from .finding_model import SEVERITIES, filter_findings, finding, plain, sev_at_least, sev_label
 from .format_detection import FORMATS
 from .grading import compute_grade
 from .renderers import render_blob_report, render_scan_report
@@ -29,8 +30,11 @@ _EPILOG = """examples:
   OSerial --data "gASV..." --format json -o out.json
   OSerial --scan ./myproject --min-severity high --fail-on critical
   OSerial --blob x.ser --format sarif -o out.sarif
+  OSerial --scan ./myproject --accept accepted.json -o report.html
   OSerial --list-rules
   OSerial --demo
+
+exit code: 0 done, 1 error or nothing that could be judged, 2 --fail-on reached or wrong option
 """
 
 def _emit(text: str, out: Optional[str]) -> int:
@@ -38,7 +42,7 @@ def _emit(text: str, out: Optional[str]) -> int:
         try:
             p = Path(out).expanduser()
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text, encoding="utf-8")
+            p.write_text(text, encoding="utf-8", errors="replace")
             print("[+] written " + str(p) + " (" + str(p.stat().st_size) + " bytes)", file=sys.stderr)
         except OSError as e:
             print("[ERROR] cannot write " + str(out) + ": " + str(e), file=sys.stderr)
@@ -48,19 +52,30 @@ def _emit(text: str, out: Optional[str]) -> int:
     return 0
 
 def _apply_min_sev(rep: Dict[str, Any], minimum: str) -> Dict[str, Any]:
+    """Shows less; the grade stays that of all findings."""
     if not minimum or minimum == "info":
         return rep
     rep = dict(rep)
     rep["findings"] = filter_findings(rep.get("findings", []), minimum)
-    rep["grade"] = compute_grade(rep["findings"])
     return rep
+
+def _set_aside_accepted(reports: List[Dict[str, Any]], path: str) -> None:
+    entries = load_accepted(path)
+    everything = [dict(f, target=rep.get("label") or "") for rep in reports for f in rep["findings"]]
+    for note in split_accepted(everything, entries)[2]:
+        print("[!] " + note, file=sys.stderr)
+    for rep in reports:
+        for f in rep["findings"]:
+            f["target"] = rep.get("label") or ""
+        kept, accepted, _ = split_accepted(rep["findings"], entries)
+        for f in rep["findings"]:
+            del f["target"]
+        rep["findings"], rep["accepted"] = kept, accepted
+        rep["grade"] = compute_grade(kept, judged=rep["grade"]["score"] is not None)
 
 def _fail_on_rc(reports: List[Dict[str, Any]], fail_on: Optional[str]) -> int:
     if not fail_on:
         return 0
-    if fail_on not in _SEV_RANK:
-        print("[ERROR] --fail-on must be one of " + ", ".join(SEVERITIES), file=sys.stderr)
-        return 1
     for rep in reports:
         for f in rep.get("findings", []):
             if sev_at_least(f["severity"], fail_on):
@@ -85,7 +100,7 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
                      help="force blob format (default: auto)")
     out = parser.add_argument_group("output")
     out.add_argument("--format", choices=list(_EXPORTERS), default=None,
-                     help="report format (txt|md|json|csv|sarif); default: coloured text")
+                     help="report format (txt|md|json|csv|sarif|html); default: by the name of --output, else coloured text")
     out.add_argument("-o", "--output", help="write report to file")
     out.add_argument("--min-severity", metavar="SEV",
                      choices=SEVERITIES, help="hide findings below this severity")
@@ -93,6 +108,7 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
                      help="exit 2 if any finding ≥ SEV (CI gate)")
     out.add_argument("-q", "--quiet", action="store_true", help="hide info-level findings")
     out.add_argument("--no-color", action="store_true", help="disable ANSI colours")
+    out.add_argument("--accept", metavar="FILE", help="JSON list of accepted findings (see the README)")
     misc = parser.add_argument_group("misc")
     misc.add_argument("--list-rules", action="store_true", help="list detection rules and exit")
     misc.add_argument("--demo", action="store_true", help="run synthetic self-test and exit")
@@ -102,11 +118,19 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
     misc.add_argument("--version", action="version",
                       version="OSerial " + __version__ + " — " + __edition__)
     args = parser.parse_args(argv)
+    if not (args.blob is not None or args.data is not None or args.hex_data is not None or args.scan is not None or args.list_rules or args.demo):
+        parser.error("nothing to do: give --blob, --data, --hex, --scan, --list-rules or --demo")
+    if args.max_blob_mb is not None and args.max_blob_mb < 1:
+        parser.error("--max-blob-mb must be at least 1")
+    if args.output and not args.format:
+        args.format = format_for(args.output)
+    for problem in CONFIG_PROBLEMS:
+        print("[!] " + problem, file=sys.stderr)
 
     if args.no_color:
         set_no_color(True)
     if args.max_blob_mb:
-        CONFIG["max_blob_mb"] = max(1, args.max_blob_mb)
+        CONFIG["max_blob_mb"] = args.max_blob_mb
     if args.show_opcodes:
         CONFIG["show_opcodes"] = True
     min_sev = args.min_severity or ("low" if args.quiet else CONFIG.get("min_severity", "info"))
@@ -114,7 +138,7 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
     # ── list rules ──
     if args.list_rules:
         rules = list_rules()
-        if args.format == "json" or (args.output and str(args.output).endswith(".json")):
+        if args.format == "json":
             return _emit(json.dumps({"tool": "OSerial", "rules": rules}, indent=2), args.output)
         if not args.output and args.format is None:
             rows = [[sev_label(r["severity"]), r["id"], ",".join(r["langs"]), r["title"]] for r in rules]
@@ -126,52 +150,51 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
             "findings": [finding("sink", r["id"], r["severity"], r["title"],
                                  location=",".join(r["langs"]), cwe=r["cwe"], mitre=r["mitre"])
                          for r in rules],
-            "grade": compute_grade([]),
+            "grade": compute_grade([], judged=False),
         }], args.format or "txt"), args.output)
 
     # ── demo ──
     if args.demo:
-        reps = run_demo(keep=args.keep_demo)
-        reps = [_apply_min_sev(r, min_sev) for r in reps]
-        if args.format or args.output:
-            rc = _emit(format_report(reps, args.format or "txt"), args.output)
-        else:
-            rc = 0
-        return rc or _fail_on_rc(reps, args.fail_on)
+        reps, wrong = run_demo(keep=args.keep_demo)
+        rc = 0
+        if args.format:
+            rc = _emit(format_report([_apply_min_sev(r, min_sev) for r in reps], args.format), args.output)
+        return rc or (1 if wrong else _fail_on_rc(reps, args.fail_on))
 
     reports: List[Dict[str, Any]] = []
 
     # ── blob ──
-    if args.blob or args.data or args.hex_data:
+    for label, given in ((args.blob, {"path": args.blob}), ("data-b64", {"data_b64": args.data}), ("data-hex", {"hex_str": args.hex_data})):
+        if next(iter(given.values())) is None:
+            continue
         try:
-            data = load_blob_input(path=args.blob, data_b64=args.data, hex_str=args.hex_data)
-        except (OSError, ValueError, FileNotFoundError) as e:
-            print("[ERROR] " + str(e), file=sys.stderr); return 1
-        label = args.blob or ("data-b64" if args.data else "data-hex")
-        rep = analyze_blob(data, label=label, fmt_hint=args.format_hint)
-        rep = _apply_min_sev(rep, min_sev)
-        reports.append(rep)
+            data = load_blob_input(**given)
+        except (OSError, ValueError) as e:
+            print("[ERROR] " + plain(e), file=sys.stderr); return 1
+        reports.append(analyze_blob(data, label=label, fmt_hint=args.format_hint, size=blob_size(args.blob) if label == args.blob else 0))
 
     # ── scan ──
-    if args.scan:
+    if args.scan is not None:
         rep = scan_tree(args.scan)
         if rep.get("error"):
             print("[ERROR] " + rep["error"], file=sys.stderr); return 1
-        rep = _apply_min_sev(rep, min_sev)
         reports.append(rep)
 
-    if not reports:
-        parser.print_help()
-        return 0
+    if args.accept:
+        try:
+            _set_aside_accepted(reports, args.accept)
+        except (OSError, ValueError) as e:
+            print("[ERROR] " + str(e), file=sys.stderr); return 1
+    shown = [_apply_min_sev(rep, min_sev) for rep in reports]
 
     # ── emit ──
     rc = 0
-    if args.format or args.output:
-        rc = _emit(format_report(reports, args.format or "txt"), args.output)
+    if args.format:
+        rc = _emit(format_report(shown, args.format), args.output)
     else:
-        for rep in reports:
+        for rep in shown:
             if rep.get("kind") == "blob":
                 render_blob_report(rep, verbose=not args.quiet)
             else:
                 render_scan_report(rep, verbose=not args.quiet)
-    return rc or _fail_on_rc(reports, args.fail_on)
+    return rc or _fail_on_rc(reports, args.fail_on) or (1 if any(rep["grade"]["score"] is None for rep in reports) else 0)

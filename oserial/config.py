@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 import json
 
 from .ui_primitives import err
@@ -24,10 +24,11 @@ _DEFAULT_CONFIG: Dict[str, Any] = {
     "skip_vendor":      True,
     "min_severity":     "info",
     "show_opcodes":     False,
-    "context_lines":    1,
     "save_dir":         str(_APP_DIR),
     "clipboard":        True,
 }
+
+CONFIG_PROBLEMS: List[str] = []
 
 def load_config() -> Dict[str, Any]:
     cfg = dict(_DEFAULT_CONFIG)
@@ -35,14 +36,20 @@ def load_config() -> Dict[str, Any]:
         if _CONFIG_FILE.exists():
             with open(_CONFIG_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict):
-                for k, v in data.items():
-                    if k in cfg and isinstance(v, type(cfg[k])):
-                        cfg[k] = v
-                    elif k in cfg and isinstance(cfg[k], float) and isinstance(v, int):
-                        cfg[k] = float(v)
-    except (OSError, ValueError):
-        pass
+            if not isinstance(data, dict):
+                raise ValueError("an object with settings is expected")
+            for k, v in data.items():
+                if k not in cfg:
+                    CONFIG_PROBLEMS.append(f"unknown setting: {k}")
+                elif type(v) is not type(cfg[k]) or isinstance(v, int) and not isinstance(v, bool) and v < 1:
+                    CONFIG_PROBLEMS.append(f"{k}: {v!r} cannot be used, {cfg[k]!r} is")
+                else:
+                    cfg[k] = v
+            if cfg["min_severity"] not in ("critical", "high", "medium", "low", "info"):
+                CONFIG_PROBLEMS.append(f"min_severity: {cfg['min_severity']!r} cannot be used, 'info' is")
+                cfg["min_severity"] = "info"
+    except (OSError, ValueError) as e:
+        CONFIG_PROBLEMS.append(f"{_CONFIG_FILE} not read, defaults are used: {e}")
     return cfg
 
 def save_config(cfg: Dict[str, Any]) -> bool:

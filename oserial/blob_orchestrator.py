@@ -19,7 +19,7 @@ from .java_parser import analyze_java
 from .layer_decoder import unwrap_layers
 from .php_parser import analyze_php
 from .pickle_parser import analyze_pickle
-from .poly_analyzers import analyze_java_xml, analyze_json_poly, analyze_node, analyze_yaml
+from .poly_analyzers import analyze_java_xml, analyze_json, analyze_json_poly, analyze_node, analyze_yaml
 from .ruby_parser import analyze_ruby
 from .ui_primitives import stamp
 
@@ -38,63 +38,43 @@ _ANALYZERS: Dict[str, Callable[[bytes], Tuple[List[Dict[str, Any]], Dict[str, An
     "ruby": analyze_ruby,
     "yaml": analyze_yaml,
     "json-poly": analyze_json_poly,
+    "json": analyze_json,
     "node": analyze_node,
     "java-xml": analyze_java_xml,
 }
 
 def analyze_blob(data: bytes, label: str = "blob",
-                 fmt_hint: str = "auto") -> Dict[str, Any]:
-    """Full offline blob inspection. Never deserializes."""
+                 fmt_hint: str = "auto", size: int = 0) -> Dict[str, Any]:
+    """Full offline blob inspection. Never deserializes. size: of the whole file, if data is a part."""
     t0 = time.time()
     limit = int(CONFIG.get("max_blob_mb", 16)) * 1024 * 1024
-    original_size = len(data)
+    original_size = max(size, len(data))
     if original_size > limit:
         data = data[:limit]
 
-    layers_in: List[Dict[str, Any]] = []
-    try:
-        inner, layers_in = unwrap_layers(data)
-    except Exception as e:  # noqa: BLE001
-        inner, layers_in = data, [{"layer": "error", "detail": str(e)[:120]}]
-
-    if fmt_hint and fmt_hint != "auto":
-        fmt = fmt_hint
-    else:
-        fmt = detect_format(inner)
+    inner, layers_in = unwrap_layers(data)
+    fmt = fmt_hint if fmt_hint and fmt_hint != "auto" else detect_format(inner)
 
     findings: List[Dict[str, Any]] = []
-    meta: Dict[str, Any] = {}
+    meta: Dict[str, Any] = {"ok": False, "why": "empty" if not inner else "no serialization format known here"}
     analyzer = _ANALYZERS.get(fmt)
-    if analyzer:
+    if analyzer and inner:
         try:
             findings, meta = analyzer(inner)
-        except Exception as e:  # noqa: BLE001
-            findings = [finding("blob", "analyze-error", "info",
-                                "Analyzer raised on " + fmt,
-                                type(e).__name__ + ": " + str(e)[:200],
-                                fmt=fmt)]
-            meta = {"ok": False, "error": str(e)[:200]}
-    else:
-        # Heuristic second pass: try each analyzer lightly if magic missed
-        for cand, fn in _ANALYZERS.items():
-            if cand in ("yaml", "json-poly", "text"):
-                continue
-            try:
-                if detect_format(inner) == cand:
-                    findings, meta = fn(inner)
-                    fmt = cand
-                    break
-            except Exception:  # noqa: BLE001
-                continue
-        if not findings:
-            findings.append(finding(
-                "blob", "unknown", "info",
-                "No known serialization format detected",
-                "Entropy=" + format(shannon_entropy(inner), ".2f")
-                + " printable=" + format(printable_ratio(inner) * 100, ".0f") + "%",
-                evidence=safe_text(inner, 120), fmt="unknown",
-            ))
-            meta = {"ok": False}
+        except Exception as e:  # noqa: BLE001 — a hostile payload must not end the audit
+            meta = {"ok": False, "why": "the analysis of " + fmt + " stopped: " + type(e).__name__ + ": " + str(e)[:200]}
+    known = bool(meta.get("ok"))
+    if not known:
+        findings.append(finding(
+            "blob", "unknown", "info", "Not recognised, so not judged",
+            str(meta.get("why") or "not valid " + FORMATS.get(fmt, fmt)) + ". Entropy=" + format(shannon_entropy(inner), ".2f")
+            + " printable=" + format(printable_ratio(inner) * 100, ".0f") + "%",
+            evidence=safe_text(inner, 120), fmt=fmt))
+    if original_size > limit or any(lay.get("cut") for lay in layers_in):
+        findings.append(finding(
+            "blob", "cut", "medium", "Only the first part was inspected",
+            f"Limit {limit // 1048576} MiB (--max-blob-mb), {original_size} byte(s) given" + ("; a packed layer is cut off or larger" if any(lay.get("cut") for lay in layers_in) else "") + ".",
+            fmt=fmt))
 
     # Layer notes
     for lay in layers_in:
@@ -106,7 +86,7 @@ def analyze_blob(data: bytes, label: str = "blob",
         ))
 
     findings = sort_findings(dedupe_findings(findings))
-    grade = compute_grade(findings)
+    grade = compute_grade(findings, judged=known)
     return {
         "kind": "blob",
         "label": label,
@@ -123,6 +103,7 @@ def analyze_blob(data: bytes, label: str = "blob",
         "meta": meta,
         "grade": grade,
         "hexdump": hexdump(inner, 96),
+        "recognised": known,
         "elapsed_ms": int((time.time() - t0) * 1000),
         "generated": stamp(),
     }
@@ -132,15 +113,11 @@ def load_blob_input(path: Optional[str] = None, data_b64: Optional[str] = None,
     if raw is not None:
         return raw
     if data_b64 is not None:
-        s = data_b64.strip().encode("ascii", errors="ignore")
-        pad = s + b"=" * (-len(s) % 4)
+        s = re.sub(r"\s", "", data_b64).replace("-", "+").replace("_", "/").rstrip("=")
         try:
-            return base64.b64decode(pad)
-        except (binascii.Error, ValueError):
-            try:
-                return base64.urlsafe_b64decode(pad)
-            except (binascii.Error, ValueError) as e:
-                raise ValueError("invalid --data base64: " + str(e)) from e
+            return base64.b64decode(s + "=" * (-len(s) % 4), validate=True)
+        except (binascii.Error, ValueError) as e:
+            raise ValueError("invalid --data base64: " + str(e)) from e
     if hex_str is not None:
         compact = re.sub(r"[\s:]", "", hex_str)
         if compact.lower().startswith("0x"):
@@ -152,11 +129,15 @@ def load_blob_input(path: Optional[str] = None, data_b64: Optional[str] = None,
     if path is not None:
         p = Path(path.strip().strip("'\"")).expanduser()
         if path == "-":
-            return sys.stdin.buffer.read()
+            return sys.stdin.buffer.read(int(CONFIG.get("max_blob_mb", 16)) * 1024 * 1024 + 1)
         if not p.is_file():
             raise FileNotFoundError("blob file not found: " + str(p))
         limit = int(CONFIG.get("max_blob_mb", 16)) * 1024 * 1024
-        size = p.stat().st_size
         with open(p, "rb") as f:
-            return f.read(limit if size > limit else size)
+            return f.read(limit + 1)
     raise ValueError("no blob input provided")
+
+def blob_size(path: Optional[str]) -> int:
+    """0 if it cannot be known, as for a pipe."""
+    p = Path((path or "-").strip().strip("'\"")).expanduser()
+    return p.stat().st_size if path != "-" and p.is_file() else 0

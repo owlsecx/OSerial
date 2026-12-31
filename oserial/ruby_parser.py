@@ -37,7 +37,10 @@ class RubyMarshalParser:
             major = self.r.u8(); minor = self.r.u8()
             if major != 4 or minor != 8:
                 self.notes.append("unusual Marshal version " + str(major) + "." + str(minor))
-            return self._value(0)
+            root = self._value(0)
+            if self.r.remaining():
+                self.notes.append(f"{self.r.remaining()} byte(s) after the end")
+            return root
         except Reader.Truncated as e:
             self.truncated = True
             self.notes.append(str(e))
@@ -73,9 +76,15 @@ class RubyMarshalParser:
             raise Reader.Truncated("bad length " + str(n))
         return self.r.read(n)
 
+    def _count(self) -> int:
+        n = self._fixnum()
+        if n < 0 or n > self.r.remaining():
+            raise Reader.Truncated("bad count " + str(n))
+        return n
+
     def _value(self, depth: int) -> Any:
-        if depth > 64 or self.r.eof():
-            return None
+        if depth > 64:
+            raise Reader.Truncated("nested deeper than 64 levels")
         t = self.r.u8()
         if t in (_RUBY_NIL, _RUBY_TRUE, _RUBY_FALSE):
             return { _RUBY_NIL: None, _RUBY_TRUE: True, _RUBY_FALSE: False }[t]
@@ -96,11 +105,11 @@ class RubyMarshalParser:
             idx = self._fixnum()
             return self.objects[idx] if 0 <= idx < len(self.objects) else "?"
         if t == _RUBY_ARRAY:
-            n = max(0, min(self._fixnum(), 10000))
+            n = self._count()
             arr = [self._value(depth + 1) for _ in range(n)]
             self.objects.append(arr); return arr
         if t in (_RUBY_HASH, _RUBY_HASHDEF):
-            n = max(0, min(self._fixnum(), 10000))
+            n = self._count()
             h = {}
             for _ in range(n):
                 k = self._value(depth + 1); v = self._value(depth + 1)
@@ -110,7 +119,7 @@ class RubyMarshalParser:
             self.objects.append(h); return h
         if t == _RUBY_OBJECT:
             cname = self._value(depth + 1); self.classes.append(str(cname))
-            n = max(0, min(self._fixnum(), 256))
+            n = self._count()
             obj = {"__class__": str(cname)}
             for _ in range(n):
                 k = self._value(depth + 1); v = self._value(depth + 1)
@@ -123,13 +132,13 @@ class RubyMarshalParser:
             self.objects.append(obj); return obj
         if t == _RUBY_IVAR:
             inner = self._value(depth + 1)
-            n = max(0, min(self._fixnum(), 64))
+            n = self._count()
             for _ in range(n):
                 self._value(depth + 1); self._value(depth + 1)
             return inner
         if t == _RUBY_STRUCT:
             cname = self._value(depth + 1); self.classes.append(str(cname))
-            n = max(0, min(self._fixnum(), 64))
+            n = self._count()
             for _ in range(n):
                 self._value(depth + 1); self._value(depth + 1)
             self.objects.append(cname); return cname
@@ -141,11 +150,13 @@ class RubyMarshalParser:
             self.objects.append(s); return s
         if t == _RUBY_BIGNUM:
             self.r.u8(); nwords = self._fixnum()
-            self.r.read(max(0, min(nwords, 1024)) * 2); return 0
+            self.r.read(max(0, nwords) * 2); return 0
         if t == _RUBY_EXTENDED:
             self._value(depth + 1); return self._value(depth + 1)
-        self.notes.append("unknown type 0x%02x" % t)
-        return None
+        if t == 67:                       # a String, Array … of an own class
+            cname = self._value(depth + 1); self.classes.append(str(cname))
+            return self._value(depth + 1)
+        raise Reader.Truncated("unknown type 0x%02x at %d" % (t, self.r.pos - 1))
 
 def analyze_ruby(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
@@ -158,16 +169,20 @@ def analyze_ruby(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         "root_type": type(root).__name__,
     }
     findings.append(finding(
-        "blob", "ruby-marshal", "high",
+        "blob", "ruby-marshal", "medium" if p.classes else "info",
         "Ruby Marshal stream detected (04 08)",
         "Marshal.load on untrusted data is RCE. Classes: " + (", ".join(p.classes[:8]) or "(none)"),
         fix="Never Marshal.load untrusted data. Prefer JSON. Use a safe white-list of permitted classes if unavoidable.",
         fmt="ruby", refs=["ruby", "rubygad", "owasp"],
         cwe=["CWE-502"], mitre=["T1190", "T1059"],
     ))
+    if p.truncated:
+        findings.append(finding("blob", "ruby-broken", "medium", "Ruby Marshal stream is broken or cut off",
+                                "; ".join(p.notes) + ". What follows was not looked at.", fmt="ruby"))
     for frag, family, sev in RUBY_GADGETS:
-        for c in p.classes + p.symbols + p.strings:
-            if frag in str(c):
+        # the class itself or one inside it; a text that only contains the word is none
+        for c in dict.fromkeys(p.classes + [s for s in p.symbols if s[:1].isupper()]):
+            if c == frag or c.startswith(frag + "::"):
                 findings.append(finding(
                     "blob", "ruby-gadget", sev,
                     "Ruby Marshal gadget: " + family,

@@ -33,7 +33,8 @@ _GRADE_COLOR = {
 def grade_color(g: str) -> str:
     return _GRADE_COLOR.get(g, C.WHITE)
 
-def compute_grade(findings: List[Dict[str, Any]]) -> Dict[str, Any]:
+def compute_grade(findings: List[Dict[str, Any]], judged: bool = True) -> Dict[str, Any]:
+    """judged False: nothing was recognised or read, so there is no grade."""
     score = 100.0
     counts = {s: 0 for s in SEVERITIES}
     for f in findings:
@@ -52,7 +53,14 @@ def compute_grade(findings: List[Dict[str, Any]]) -> Dict[str, Any]:
     elif counts.get("high", 0) >= 1 and letter in ("A+", "A"):
         letter = "B"
         score = min(score, 85.0)
+    if not judged:
+        return {"score": None, "grade": "-", "counts": counts}
     return {"score": round(score, 1), "grade": letter, "counts": counts}
+
+def grade_line(g: Dict[str, Any]) -> str:
+    if g["score"] is None:
+        return color("none — nothing could be judged", C.YELLOW + C.BOLD)
+    return f"{color(g['grade'], grade_color(g['grade']) + C.BOLD)}  {score_bar(g['score'])} {g['score']}/100"
 
 def score_bar(score: float, width: int = 20) -> str:
     filled = int(width * max(0.0, min(100.0, score)) / 100)

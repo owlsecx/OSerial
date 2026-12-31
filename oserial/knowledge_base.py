@@ -73,7 +73,18 @@ PY_BENIGN_GLOBALS = {
     ("builtins", "bytearray"), ("builtins", "complex"), ("builtins", "object"),
     ("copy_reg", "_reconstructor"), ("copyreg", "_reconstructor"),
     ("uuid", "UUID"), ("numpy.core.multiarray", "_reconstruct"), ("numpy", "ndarray"),
-    ("_codecs", "encode"), ("pathlib", "PosixPath"),
+    ("_codecs", "encode"), ("pathlib", "PosixPath"), ("pathlib", "PurePosixPath"),
+    ("datetime", "time"), ("datetime", "timezone"), ("collections", "Counter"),
+    ("fractions", "Fraction"), ("copy_reg", "__newobj__"), ("copyreg", "__newobj__"),
+    ("numpy", "dtype"), ("numpy.core.multiarray", "scalar"), ("numpy._core.multiarray", "_reconstruct"),
+    ("numpy._core.multiarray", "scalar"), ("array", "array"), ("array", "_array_reconstructor"),
+    ("types", "SimpleNamespace"),
+}
+
+PY_BENIGN_BUILTINS = {
+    "set", "frozenset", "bytearray", "bytes", "str", "int", "float", "complex", "bool", "object",
+    "list", "dict", "tuple", "range", "xrange", "slice", "Exception", "ValueError", "TypeError", "KeyError",
+    "RuntimeError", "OSError",
 }
 
 PHP_MAGIC = ["__wakeup", "__destruct", "__toString", "__call", "__get", "__set",

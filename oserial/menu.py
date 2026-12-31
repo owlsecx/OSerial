@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .config import CONFIG_PROBLEMS
 import sys
 import time
 
@@ -19,7 +20,7 @@ _MENU_ITEMS = [
     ("3",  C.CYAN,    "Scan Source Tree",      "unsafe sinks across languages"),
     ("4",  C.CYAN,    "List Rules",            "blob gadgets + source sinks"),
     ("5",  C.MAGENTA, "Run Demo / Self-Test",  "synthetic blobs + vuln tree"),
-    ("6",  C.MAGENTA, "Re-export Last",        "TXT / MD / JSON / CSV / SARIF"),
+    ("6",  C.MAGENTA, "Re-export Last",        "TXT / MD / JSON / CSV / SARIF / HTML"),
     ("S",  C.YELLOW,  "Settings",              "limits, severity, save dir"),
     ("A",  C.YELLOW,  "About",                 "ethics, version, references"),
     ("X",  C.RED,     "Exit",                  ""),
@@ -37,6 +38,10 @@ _DISPATCH = {
 }
 
 def main_menu() -> None:
+    for problem in CONFIG_PROBLEMS:
+        warn(problem)
+    if CONFIG_PROBLEMS:
+        pause()
     while True:
         clear(); banner()
         for key, clr, label, desc in _MENU_ITEMS:
@@ -44,11 +49,7 @@ def main_menu() -> None:
             print(f"  {color('['+key+']', clr):<{14 if no_color() else 23}}{color(f'{label:<22}', C.WHITE)} {desc_s}")
         print()
         print(color("─" * min(terminal_width(), 70), C.CYAN))
-        try:
-            choice = input(color("[»] Select option: ", C.YELLOW)).strip().upper()
-        except EOFError:
-            print(color(f"\n  [✔] Goodbye! — {__website__}\n", C.GREEN))
-            sys.exit(0)
+        choice = input(color("[»] Select option: ", C.YELLOW)).strip().upper()
         if choice == "X":
             print(color(f"\n  [✔] Goodbye! — {__website__}\n", C.GREEN))
             sys.exit(0)
@@ -59,8 +60,6 @@ def main_menu() -> None:
                 fn()
             except KeyboardInterrupt:
                 warn("Operation cancelled.")
-            except EOFError:
-                print()
             pause()
         else:
             err(f"Unknown option '{choice}'.")

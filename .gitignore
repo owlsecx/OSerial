@@ -12,6 +12,7 @@ venv/
 *.sarif
 *.json
 *.csv
+*.md
 
 # Editor / OS
 .vscode/

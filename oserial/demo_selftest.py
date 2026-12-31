@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 import base64
 import shutil
 import struct
@@ -15,7 +15,7 @@ from .java_parser import _SC_SERIALIZABLE, _TC_CLASSDESC, _TC_ENDBLOCKDATA, _TC_
 from .renderers import render_scan_report
 from .ruby_parser import _RUBY_OBJECT, _RUBY_SYMBOL
 from .source_sink_scanner import scan_tree
-from .ui_primitives import Spinner, hint, info, ok, print_header, section, warn
+from .ui_primitives import Spinner, err, hint, info, ok, print_header, section, warn
 
 # ═══════════════════════════════════════════════════════════════
 # Demo — synthetic blobs + vulnerable source tree
@@ -58,7 +58,7 @@ def _craft_java() -> bytes:
 def _craft_php() -> bytes:
     # O:32:"Monolog\\Handler\\SyslogUdpHandler":1:{s:8:"__wakeup";s:6:"system";}
     # Use a simpler well-formed object referencing __wakeup and a known gadget class.
-    return (b'O:33:"Monolog\\Handler\\SyslogUdpHandler":2:{'
+    return (b'O:32:"Monolog\\Handler\\SyslogUdpHandler":2:{'
             b's:8:"__wakeup";s:6:"system";'
             b's:4:"note";s:4:"demo";}')
 
@@ -159,12 +159,13 @@ def _write_vuln_tree(root: Path) -> List[str]:
         written.append(str(p))
     return written
 
-def run_demo(keep: bool = False) -> List[Dict[str, Any]]:
-    """Synthesize blobs + vuln tree, analyze, print, clean up. Returns reports."""
+def run_demo(keep: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Synthesize blobs + vuln tree, analyze, print, clean up. Returns reports and what went wrong."""
     print_header("OSerial Self-Test Demo")
     hint("Static training data only. Never run or deserialize demo files.")
     print()
     reports: List[Dict[str, Any]] = []
+    wrong: List[str] = []
     blobs = [
         ("demo-pickle-p0.pkl", _craft_pickle(), "pickle"),
         ("demo-pickle-p2.pkl", _craft_pickle_proto2(), "pickle"),
@@ -186,11 +187,12 @@ def run_demo(keep: bool = False) -> List[Dict[str, Any]]:
         for name, data, hint_fmt in blobs:
             path = blob_dir / name
             path.write_bytes(data)
-            # Also exercise layer unwrap: write a base64-wrapped copy for the first pickle
             rep = analyze_blob(data, label=name, fmt_hint="auto")
             reports.append(rep)
             g = rep["grade"]
             top = [f for f in rep["findings"] if f["severity"] in ("critical", "high")]
+            if rep["format"] != hint_fmt or not top:
+                wrong.append(f"{name}: read as {rep['format']}, {len(top)} critical/high")
             print("    format=" + color(rep["format"], C.CYAN)
                   + " grade=" + color(g["grade"], grade_color(g["grade"]))
                   + "  critical/high=" + str(len(top)))
@@ -205,6 +207,8 @@ def run_demo(keep: bool = False) -> List[Dict[str, Any]]:
         ok("Detected format " + rep["format"] + " via layers "
            + " → ".join(l["layer"] for l in rep["layers"]))
 
+        if rep["format"] != "pickle":
+            wrong.append("base64 layer not unwrapped")
         section("Vulnerable source tree")
         written = _write_vuln_tree(src_dir)
         info("Wrote " + str(len(written)) + " files under " + str(src_dir))
@@ -213,10 +217,16 @@ def run_demo(keep: bool = False) -> List[Dict[str, Any]]:
         reports.append(scan)
         render_scan_report(scan, verbose=False)
 
+        hit = {Path(f["location"]).name for f in scan["findings"]}
+        want = {"views.py", "Main.java", "index.php", "HomeController.cs", "web.config", "models.rb", "handler.js", "payload.yml"}
+        if hit != want:
+            wrong.append(f"source tree: found in {sorted(hit)}")
         section("Demo summary")
         crit = sum(1 for r in reports for f in r["findings"] if f["severity"] == "critical")
         high = sum(1 for r in reports for f in r["findings"] if f["severity"] == "high")
-        ok("Demo complete — critical=" + str(crit) + " high=" + str(high)
+        for w in wrong:
+            err("Wrong: " + w)
+        (ok if not wrong else warn)(("Everything detected" if not wrong else "Self-test failed") + " — critical=" + str(crit) + " high=" + str(high)
            + " reports=" + str(len(reports)))
     finally:
         if keep:
@@ -224,4 +234,4 @@ def run_demo(keep: bool = False) -> List[Dict[str, Any]]:
         else:
             shutil.rmtree(tmp, ignore_errors=True)
             info("Cleaned up " + str(tmp))
-    return reports
+    return reports, wrong

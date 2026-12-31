@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
+import re
 import struct
 
 from .byte_helpers import Reader
@@ -71,28 +72,29 @@ class JavaStreamParser:
                 return {"ok": False, "error": "not a Java serialization stream (bad magic)"}
             if version != 5:
                 self.notes.append("unusual stream version " + str(version))
-            while not self.r.eof() and self.objects < 5000:
+            while not self.r.eof():
                 try:
                     self._content(0)
                     self.objects += 1
-                except Reader.Truncated:
+                except Reader.Truncated as e:
                     self.truncated = True
+                    self.notes.append(str(e))
                     break
-                except Exception as e:  # noqa: BLE001 — tolerate corrupt blobs
+                except (ValueError, RecursionError, struct.error, UnicodeError, TypeError, AttributeError) as e:
                     self.notes.append("parse stop: " + type(e).__name__ + ": " + str(e)[:120])
+                    self.truncated = True
                     break
         except Reader.Truncated:
             self.truncated = True
         return {
             "ok": True, "truncated": self.truncated, "objects": self.objects,
-            "classes": self.classes, "strings": self.strings[:500], "notes": self.notes,
+            "classes": self.classes, "strings": self.strings, "notes": self.notes,
             "class_names": [c["name"] for c in self.classes],
         }
 
     def _content(self, depth: int) -> Any:
         if depth > self.max_depth:
-            self.notes.append("max depth reached")
-            return None
+            raise Reader.Truncated("nested deeper than the setting max_depth allows")
         if self.r.eof():
             raise Reader.Truncated("eof")
         tc = self.r.u8()
@@ -116,7 +118,9 @@ class JavaStreamParser:
         if tc == _TC_ARRAY:
             return self._array(depth)
         if tc == _TC_CLASS:
-            return self._content(depth + 1)
+            desc = self._content(depth + 1)
+            self._new_handle(desc)
+            return desc
         if tc == _TC_ENUM:
             return self._enum(depth)
         if tc == _TC_BLOCKDATA:
@@ -124,9 +128,6 @@ class JavaStreamParser:
             return self.r.read(n)
         if tc == _TC_BLOCKDATALONG:
             n = self.r.u32()
-            if n > 1 << 20:
-                self.notes.append("oversized blockdata " + str(n))
-                n = min(n, 1 << 20)
             return self.r.read(n)
         if tc == _TC_ENDBLOCKDATA:
             return None
@@ -138,12 +139,11 @@ class JavaStreamParser:
             self.notes.append("TC_EXCEPTION in stream")
             self._content(depth + 1)
             return None
-        self.notes.append("unknown TC 0x%02x at %d" % (tc, self.r.pos - 1))
-        return None
+        raise Reader.Truncated("unknown type code 0x%02x at %d" % (tc, self.r.pos - 1))
 
     def _string(self, long: bool) -> str:
         n = self.r.i64() if long else self.r.u16()
-        if n < 0 or n > 1 << 20:
+        if n < 0 or n > self.r.remaining():
             raise Reader.Truncated("bad string length " + str(n))
         raw = self.r.read(n)
         try:
@@ -151,27 +151,28 @@ class JavaStreamParser:
         except UnicodeDecodeError:
             s = raw.decode("latin-1", errors="replace")
         self._new_handle(s)
-        if len(s) <= 512:
-            self.strings.append(s)
+        self.strings.append(s[:512])
         return s
 
     def _class_desc(self, depth: int, proxy: bool) -> Dict[str, Any]:
         if proxy:
+            handle = self._new_handle(None)
             n = self.r.u32()
-            ifaces = [self._content(depth + 1) for _ in range(min(n, 256))]
+            ifaces = [self._utf() for _ in range(min(n, self.r.remaining()))]
             desc: Dict[str, Any] = {"name": "Proxy", "proxy": True, "interfaces": ifaces,
                                     "fields": [], "flags": 0, "suid": 0}
-            self._new_handle(desc)
+            self.handles[handle] = desc
             self._class_annotation(depth)
             desc["super"] = self._content(depth + 1)
             self.classes.append(desc)
             return desc
         name = self._utf()
         suid = self.r.i64()
+        handle = self._new_handle(None)
         flags = self.r.u8()
         nfields = self.r.u16()
         fields = []
-        for _ in range(min(nfields, 1024)):
+        for _ in range(nfields):
             tcode = self.r.u8()
             fname = self._utf()
             ftype = ""
@@ -181,7 +182,7 @@ class JavaStreamParser:
                 ftype = _PRIM_CODES.get(tcode, chr(tcode))
             fields.append({"name": fname, "type": ftype, "code": chr(tcode) if 32 <= tcode < 127 else "?"})
         desc = {"name": name, "suid": suid, "flags": flags, "fields": fields, "proxy": False}
-        self._new_handle(desc)
+        self.handles[handle] = desc
         self._class_annotation(depth)
         desc["super"] = self._content(depth + 1)
         self.classes.append(desc)
@@ -197,10 +198,7 @@ class JavaStreamParser:
             if self.r.peek(1)[:1] == bytes([_TC_ENDBLOCKDATA]):
                 self.r.u8()
                 return
-            try:
-                self._content(depth + 1)
-            except Reader.Truncated:
-                return
+            self._content(depth + 1)
 
     def _class_chain(self, desc: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
         chain = []
@@ -216,11 +214,9 @@ class JavaStreamParser:
         for cd in reversed(self._class_chain(desc if isinstance(desc, dict) else None)):
             flags = cd.get("flags", 0)
             for f in cd.get("fields", []):
-                try:
-                    obj[f["name"]] = self._read_field(f, depth)
-                except Reader.Truncated:
-                    self.truncated = True
-                    return obj
+                obj[f["name"]] = self._read_field(f, depth)
+            if flags & _SC_EXTERNALIZABLE and not flags & _SC_BLOCK_DATA:
+                raise Reader.Truncated("old Externalizable data has no end mark")
             if flags & (_SC_WRITE_METHOD | _SC_EXTERNALIZABLE):
                 self._object_annotation(depth)
         return obj
@@ -254,22 +250,19 @@ class JavaStreamParser:
             if b[0] == _TC_ENDBLOCKDATA:
                 self.r.u8()
                 return
-            try:
-                self._content(depth + 1)
-            except Reader.Truncated:
-                return
+            self._content(depth + 1)
 
     def _array(self, depth: int) -> List[Any]:
         desc = self._content(depth + 1)
         size = struct.unpack(">i", self.r.read(4))[0]
-        size = max(0, min(size, 10000))
+        if size < 0:
+            raise Reader.Truncated("bad array size " + str(size))
         name = (desc or {}).get("name", "[?") if isinstance(desc, dict) else "[?"
         arr: List[Any] = []
         self._new_handle(arr)
         if name.startswith("[") and len(name) > 1 and name[1] in "BCDFIJSZ":
-            prim = name[1]
-            for _ in range(size):
-                arr.append(self._read_field({"code": prim}, depth))
+            width = {"B": 1, "C": 2, "D": 8, "F": 4, "I": 4, "J": 8, "S": 2, "Z": 1}[name[1]]
+            arr.append(self.r.read(size * width))
         else:
             for _ in range(size):
                 arr.append(self._content(depth + 1))
@@ -277,17 +270,23 @@ class JavaStreamParser:
 
     def _enum(self, depth: int) -> str:
         self._content(depth + 1)
-        name = self._content(depth + 1)
-        self._new_handle(name)
-        return str(name)
+        handle = self._new_handle(None)
+        name = self.handles[handle] = str(self._content(depth + 1))
+        return name
+
+def _gadget(name: str, family: str, sev: str, detail: str) -> Dict[str, Any]:
+    return finding(
+        "blob", "java-gadget", sev, "Java gadget class: " + family, detail,
+        fix="Block this class with an ObjectInputFilter; remove the vulnerable library from the classpath.",
+        evidence=name, fmt="java", refs=["ysoserial", "jep290", "owasp"],
+        mitre=["T1190", "T1059"], cwe=["CWE-502", "CWE-94"])
 
 def analyze_java(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     parser = JavaStreamParser(data, max_depth=int(CONFIG.get("max_depth", 64)))
     meta = parser.parse()
     if not meta.get("ok"):
-        findings.append(finding("blob", "java-bad-magic", "info", "Not a Java serialization stream",
-                                meta.get("error", ""), fmt="java"))
+        meta["why"] = meta.get("error", "the stream ends after its first bytes")
         return findings, meta
 
     findings.append(finding(
@@ -300,28 +299,23 @@ def analyze_java(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         mitre=["T1190", "T1203"],
     ))
 
-    names = meta.get("class_names", [])
-    lower_map = {n.lower(): n for n in names}
+    names = set(meta.get("class_names", []))
     matched = set()
     for frag, family, sev in JAVA_GADGETS:
-        fl = frag.lower()
-        for ln, orig in lower_map.items():
-            if fl in ln and orig not in matched:
+        for orig in names:
+            bare = orig.lstrip("[")
+            bare = bare[1:-1] if orig.startswith("[") and bare.startswith("L") else bare
+            if (bare == frag or bare.startswith(frag + "$")) and orig not in matched:
                 matched.add(orig)
-                findings.append(finding(
-                    "blob", "java-gadget", sev,
-                    "Java gadget class: " + family,
-                    "Class '" + orig + "' is a known ysoserial / gadget-chain component (" + family + ").",
-                    fix="Block this class with an ObjectInputFilter; remove the vulnerable library from the classpath.",
-                    evidence=orig, fmt="java",
-                    refs=["ysoserial", "jep290", "owasp"],
-                    mitre=["T1190", "T1059"],
-                    cwe=["CWE-502", "CWE-94"],
-                ))
+                findings.append(_gadget(orig, family, sev, "Class '" + orig + "' is a known ysoserial / gadget-chain component (" + family + ")."))
+        # where the walk stopped, the name can still stand in the bytes
+        if meta["truncated"] and frag.encode() in data and not any(frag in m for m in matched) and re.search(re.escape(frag.encode()) + rb"(?![\w.])", data):
+            matched.add(frag)
+            findings.append(_gadget(frag, family, sev, "The name '" + frag + "' (" + family + ") stands in the part that could not be read."))
 
-    for s in meta.get("strings", []):
+    for s in dict.fromkeys(meta.get("strings", [])):
         for needle, desc in JAVA_DANGEROUS_STRINGS:
-            if needle in s:
+            if re.search(r"(?<!\w)" + re.escape(needle) + (r"(?!\w)" if needle[-1].isalnum() and needle != "Pwner" else ""), s):
                 findings.append(finding(
                     "blob", "java-string", "high" if needle in ("ysoserial", "Pwner", "ldap://", "rmi://") else "medium",
                     "Suspicious string in Java stream: " + desc,
@@ -341,7 +335,7 @@ def analyze_java(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         ))
 
     if meta.get("truncated"):
-        findings.append(finding("blob", "java-truncated", "low", "Stream truncated or incomplete",
-                                "Parser hit end-of-data mid-object; remaining content may be missing.",
+        findings.append(finding("blob", "java-truncated", "medium", "Stream broken or cut off",
+                                "; ".join(meta["notes"]) + ". What follows was not walked through; known names were searched in the bytes.",
                                 fmt="java"))
     return findings, meta

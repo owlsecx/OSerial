@@ -13,10 +13,7 @@ from .knowledge_base import PHP_DANGEROUS_STRINGS, PHP_GADGETS, PHP_MAGIC
 
 class PHPParser:
     def __init__(self, data: bytes) -> None:
-        try:
-            self.s = data.decode("utf-8", errors="surrogateescape")
-        except Exception:  # noqa: BLE001
-            self.s = data.decode("latin-1", errors="replace")
+        self.s = data.decode("latin-1")        # lengths count bytes
         self.i = 0
         self.classes: List[str] = []
         self.strings: List[str] = []
@@ -34,7 +31,10 @@ class PHPParser:
 
     def parse(self) -> Any:
         try:
-            return self._value(0)
+            root = self._value(0)
+            if self.s[self.i:].strip():
+                self.notes.append(f"{len(self.s) - self.i} byte(s) after the end")
+            return root
         except (ValueError, IndexError) as e:
             self.truncated = True
             self.notes.append(str(e)[:160])
@@ -59,6 +59,8 @@ class PHPParser:
             return self._string()
         if t == "a":
             return self._array(depth)
+        if t == "E":
+            return self._enum()
         if t in ("O", "C"):
             return self._object(depth, custom=(t == "C"))
         if t == "r" or t == "R":
@@ -66,81 +68,74 @@ class PHPParser:
         raise ValueError("unknown type '" + t + "' at " + str(self.i))
 
     def _int(self) -> int:
-        m = re.match(r"i:(-?\d+);", self.s[self.i:])
+        m = re.compile(r"i:([-+]?\d+);").match(self.s, self.i)
         if not m:
             raise ValueError("bad int")
-        self.i += m.end()
+        self.i = m.end()
         return int(m.group(1))
 
     def _bool(self) -> bool:
-        m = re.match(r"b:([01]);", self.s[self.i:])
+        m = re.compile(r"b:([01]);").match(self.s, self.i)
         if not m:
             raise ValueError("bad bool")
-        self.i += m.end()
+        self.i = m.end()
         return m.group(1) == "1"
 
     def _float(self) -> float:
-        m = re.match(r"d:([^;]+);", self.s[self.i:])
+        m = re.compile(r"d:([^;]+);").match(self.s, self.i)
         if not m:
             raise ValueError("bad float")
-        self.i += m.end()
+        self.i = m.end()
         try:
             return float(m.group(1))
         except ValueError:
             return 0.0
 
     def _string(self) -> str:
-        m = re.match(r"s:(\d+):\"", self.s[self.i:])
+        m = re.compile(r"s:(\d+):\"").match(self.s, self.i)
         if not m:
             raise ValueError("bad string header")
         n = int(m.group(1))
-        self.i += m.end()
-        # Length is in BYTES of the original encoding; approximate with latin-1 roundtrip.
+        self.i = m.end()
         raw = self.s[self.i:self.i + n]
-        self.i += n
-        if self.peek(2) == '";':
-            self.i += 2
-        else:
-            # tolerate missing terminator
-            if self.peek(1) == '"':
-                self.i += 1
-            if self.peek(1) == ";":
-                self.i += 1
-        if len(raw) <= 512:
-            self.strings.append(raw)
-            for magic in PHP_MAGIC:
-                if magic in raw:
-                    self.magic_hits.append(magic)
-        return raw
+        if self.s[self.i + n:self.i + n + 2] != '";':
+            raise ValueError("length of a string is wrong at " + str(self.i))
+        self.i += n + 2
+        text = raw.encode("latin-1").decode("utf-8", "replace")
+        self.strings.append(text[:512])
+        for magic in PHP_MAGIC:
+            if text == magic:
+                self.magic_hits.append(magic)
+        return text
+
+    def _enum(self) -> str:
+        m = re.compile(r'E:\d+:"([^"]*)";').match(self.s, self.i)
+        if not m:
+            raise ValueError("bad enum")
+        self.i = m.end()
+        return m.group(1)
 
     def _array(self, depth: int) -> Dict[Any, Any]:
-        m = re.match(r"a:(\d+):\{", self.s[self.i:])
+        m = re.compile(r"a:(\d+):\{").match(self.s, self.i)
         if not m:
             raise ValueError("bad array")
         n = int(m.group(1))
-        self.i += m.end()
+        self.i = m.end()
         out: Dict[Any, Any] = {}
-        for _ in range(min(n, 10000)):
-            if self.peek(1) == "}":
-                break
+        for _ in range(n):
             k = self._value(depth + 1)
-            v = self._value(depth + 1)
-            out[k] = v
-        if self.peek(1) == "}":
-            self.i += 1
+            if not isinstance(k, (int, str)):
+                raise ValueError("key of an array is neither number nor text")
+            out[k] = self._value(depth + 1)
+        self.eat("}")
         return out
 
     def _object(self, depth: int, custom: bool = False) -> Dict[str, Any]:
-        m = re.match(r"[OC]:(\d+):\"([^\"]*)\":(\d+):\{", self.s[self.i:])
+        m = re.compile(r"[OC]:\+?(\d+):\"([^\"]*)\":(\d+):\{").match(self.s, self.i)
         if not m:
-            # Custom C: may use binary payload length after classname
-            m2 = re.match(r"C:(\d+):\"([^\"]*)\":(\d+):\{", self.s[self.i:])
-            if not m2:
-                raise ValueError("bad object")
-            m = m2
-            custom = True
-        nlen, cname, nprops = int(m.group(1)), m.group(2), int(m.group(3))
-        self.i += m.end()
+            raise ValueError("bad object")
+        cname, nprops = m.group(2), int(m.group(3))
+        self.i = m.end()
         self.classes.append(cname)
         for magic in PHP_MAGIC:
             if magic.lower() in cname.lower():
@@ -150,31 +145,22 @@ class PHPParser:
             # Custom serialization: opaque byte payload of length nprops
             payload = self.s[self.i:self.i + nprops]
             self.i += nprops
-            if self.peek(1) == "}":
-                self.i += 1
-            props["__custom__"] = payload[:200]
-            if len(payload) <= 512:
-                self.strings.append(payload)
+            self.eat("}")
+            self.strings.append(payload[:512])
         else:
-            for _ in range(min(nprops, 10000)):
-                if self.peek(1) == "}":
-                    break
+            for _ in range(nprops):
                 k = self._value(depth + 1)
-                v = self._value(depth + 1)
-                props[k] = v
-                if isinstance(k, str):
-                    for magic in PHP_MAGIC:
-                        if magic in k:
-                            self.magic_hits.append(magic)
-            if self.peek(1) == "}":
-                self.i += 1
+                if not isinstance(k, (int, str)):
+                    raise ValueError("name of a property is neither number nor text")
+                props[k] = self._value(depth + 1)
+            self.eat("}")
         return {"__class__": cname, "props": props}
 
     def _ref(self) -> str:
-        m = re.match(r"[rR]:(\d+);", self.s[self.i:])
+        m = re.compile(r"[rR]:(\d+);").match(self.s, self.i)
         if not m:
             raise ValueError("bad ref")
-        self.i += m.end()
+        self.i = m.end()
         return "R:" + m.group(1)
 
 def analyze_php(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -187,9 +173,8 @@ def analyze_php(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         "magic": sorted(set(p.magic_hits)), "truncated": p.truncated,
         "notes": p.notes, "root_type": type(root).__name__ if root is not None else None,
     }
-    if not meta["ok"] and not p.classes:
-        findings.append(finding("blob", "php-bad", "info", "Not valid PHP serialize() data",
-                                "; ".join(p.notes) or "parse failed", fmt="php"))
+    if not p.classes and not p.strings and p.truncated:
+        meta["why"] = "not valid serialize() data: " + "; ".join(p.notes)
         return findings, meta
 
     findings.append(finding(
@@ -236,13 +221,17 @@ def analyze_php(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
                     cwe=["CWE-502", "CWE-94"], mitre=["T1190", "T1059"],
                 ))
 
-    blob_l = data[:4096].decode("latin-1", errors="replace").lower()
+    if p.truncated:
+        findings.append(finding("blob", "php-broken", "medium", "PHP payload is broken or cut off",
+                                "; ".join(p.notes) + ". What follows was not looked at.", fmt="php"))
+    # a function name as a value of its own is what a chain calls; "Windows system" is only text
+    callable_names = {s.strip("\\").lower() for s in p.strings}
     for ds in PHP_DANGEROUS_STRINGS:
-        if ds.lower() in blob_l:
+        if ds in callable_names or ds == "<?php" and any(ds in s.lower() for s in callable_names):
             findings.append(finding(
-                "blob", "php-string", "high" if ds in ("system", "exec", "eval", "passthru", "shell_exec") else "medium",
-                "Dangerous string in PHP payload: " + ds,
-                "Payload contains '" + ds + "'.",
+                "blob", "php-string", "high" if p.classes else "medium",
+                "Dangerous function name in PHP payload: " + ds,
+                "A value of the payload is '" + ds + "'." + ("" if p.classes else " Without an object nothing calls it."),
                 evidence=ds, fmt="php", refs=["phpggc"],
             ))
     return findings, meta

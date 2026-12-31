@@ -65,6 +65,10 @@ REFS: Dict[str, str] = {
     "xstream": "https://x-stream.github.io/security.html",
 }
 
+def plain(text: Any) -> str:
+    """Names inside a payload may hold characters that change the terminal."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(text))
+
 def finding(kind: str, rule: str, severity: str, title: str, detail: str = "",
             fix: str = "", evidence: str = "", location: str = "", line: int = 0,
             fmt: str = "", cwe: Optional[List[str]] = None, mitre: Optional[List[str]] = None,
@@ -72,9 +76,9 @@ def finding(kind: str, rule: str, severity: str, title: str, detail: str = "",
     if severity not in _SEV_PENALTY:
         severity = "info"
     return {
-        "kind": kind, "rule": rule, "severity": severity, "title": title,
-        "detail": detail, "fix": fix, "evidence": evidence[:300],
-        "location": location, "line": line, "format": fmt,
+        "kind": kind, "rule": rule, "severity": severity, "title": plain(title),
+        "detail": plain(detail), "fix": fix, "evidence": plain(evidence[:300]),
+        "location": plain(location), "line": line, "format": fmt,
         "cwe": list(cwe or ["CWE-502"]), "mitre": list(mitre or ["T1190"]),
         "refs": [REFS.get(r, r) for r in (refs or ["owasp"])],
     }
@@ -96,7 +100,7 @@ def dedupe_findings(ff: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     seen = set()
     out: List[Dict[str, Any]] = []
     for f in ff:
-        key = (f["rule"], f.get("location", ""), f.get("line", 0), f.get("evidence", "")[:80])
+        key = (f["rule"], f["title"], f.get("location", ""), f.get("line", 0), f.get("evidence", "")[:80])
         if key in seen:
             continue
         seen.add(key)

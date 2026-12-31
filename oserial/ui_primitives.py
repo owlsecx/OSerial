@@ -113,8 +113,4 @@ def hint(msg: str) -> None: print(f"  {color('[→]', C.BLUE)} {color(msg, C.DIM
 
 def ask(prompt: str, default: str = "") -> str:
     suffix = f" [{default}]" if default else ""
-    try:
-        v = input(color(f"  [»] {prompt}{suffix}: ", C.CYAN)).strip()
-    except EOFError:
-        v = ""
-    return v or default
+    return input(color(f"  [»] {prompt}{suffix}: ", C.CYAN)).strip() or default

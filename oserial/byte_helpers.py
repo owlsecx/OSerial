@@ -49,7 +49,7 @@ def safe_text(data: bytes, limit: int = 200) -> str:
 
 _ASCII_RUN_RE = re.compile(rb"[\x20-\x7e]{4,}")
 
-def ascii_strings(data: bytes, minimum: int = 4, limit: int = 2000) -> List[str]:
+def ascii_strings(data: bytes, minimum: int = 4, limit: int = 100_000) -> List[str]:
     out: List[str] = []
     for m in _ASCII_RUN_RE.finditer(data):
         s = m.group().decode("ascii", "replace")

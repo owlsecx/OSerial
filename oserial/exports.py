@@ -1,18 +1,26 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List
+from urllib.parse import quote
 import csv
+import html
 import io
 import json
+import re
 
 from .identity_constants import __author__, __version__, __website__
-from .finding_model import REFS, _SARIF_LEVEL
+from .finding_model import REFS, _SARIF_LEVEL, plain
+from .htmlkit import html_chip, html_page, html_search, html_table, html_tiles
 from .ui_primitives import stamp
 
 # ═══════════════════════════════════════════════════════════════
-# Exports — TXT / MD / JSON / CSV / SARIF
+# Exports — TXT / MD / JSON / CSV / SARIF / HTML
 # ═══════════════════════════════════════════════════════════════
 
+
+def _grade_text(rep: Dict[str, Any]) -> str:
+    g = rep["grade"]
+    return "none, nothing could be judged" if g["score"] is None else g["grade"] + " (" + str(g["score"]) + ")"
 
 def report_to_txt(reports: List[Dict[str, Any]]) -> str:
     lines: List[str] = [
@@ -29,13 +37,14 @@ def report_to_txt(reports: List[Dict[str, Any]]) -> str:
                       "  format : " + rep.get("format_name", "") + " (" + rep.get("format", "") + ")",
                       "  size   : " + str(rep.get("size")),
                       "  sha256 : " + str(rep.get("sha256")),
-                      "  grade  : " + rep["grade"]["grade"] + " (" + str(rep["grade"]["score"]) + ")"]
+                      "  grade  : " + _grade_text(rep)]
             if rep.get("layers"):
                 lines.append("  layers : " + " -> ".join(l["layer"] for l in rep["layers"]))
         else:
             lines += ["SCAN  " + str(rep.get("root")),
                       "  files  : " + str(rep.get("files_scanned")),
-                      "  grade  : " + rep["grade"]["grade"] + " (" + str(rep["grade"]["score"]) + ")"]
+                      "  grade  : " + _grade_text(rep)]
+        lines += ["  note   : " + n for n in rep.get("notes", [])]
         lines.append("  findings:")
         for f in rep.get("findings", []):
             loc = f.get("location") or ""
@@ -51,8 +60,14 @@ def report_to_txt(reports: List[Dict[str, Any]]) -> str:
             if f.get("fix"):
                 lines.append("      fix: " + f["fix"])
             lines.append("      " + ", ".join(f.get("cwe", []) + f.get("mitre", [])))
+        for f, e in rep.get("accepted", []):
+            lines.append("  - [accepted] " + f["rule"] + "  " + f["title"] + "  " + f["location"] + "  reason: " + e["reason"])
         lines.append("-" * 70)
     return "\n".join(lines) + "\n"
+
+def _md(text: str) -> str:
+    """Text of a payload must stay text in the page."""
+    return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", str(text))
 
 def report_to_md(reports: List[Dict[str, Any]]) -> str:
     lines: List[str] = [
@@ -68,12 +83,13 @@ def report_to_md(reports: List[Dict[str, Any]]) -> str:
                       "| Format | " + rep.get("format_name", "") + " |",
                       "| Size | " + str(rep.get("size")) + " |",
                       "| SHA-256 | `" + str(rep.get("sha256")) + "` |",
-                      "| Grade | **" + rep["grade"]["grade"] + "** (" + str(rep["grade"]["score"]) + ") |", ""]
+                      "| Grade | **" + _grade_text(rep) + "** |", ""]
         else:
             lines += ["## Scan: `" + str(rep.get("root")) + "`", "",
                       "| Field | Value |", "|---|---|",
                       "| Files | " + str(rep.get("files_scanned")) + " |",
-                      "| Grade | **" + rep["grade"]["grade"] + "** (" + str(rep["grade"]["score"]) + ") |", ""]
+                      "| Grade | **" + _grade_text(rep) + "** |", ""]
+        lines += ["> " + _md(n) + "\n" for n in rep.get("notes", [])]
         lines += ["### Findings", "",
                   "| Severity | Rule | Title | Location | CWE / ATT&CK |",
                   "|---|---|---|---|---|"]
@@ -83,11 +99,11 @@ def report_to_md(reports: List[Dict[str, Any]]) -> str:
                 loc += ":" + str(f["line"])
             tags = " ".join(f.get("cwe", []) + f.get("mitre", []))
             lines.append("| " + f["severity"] + " | `" + f["rule"] + "` | "
-                         + f["title"].replace("|", "/") + " | `" + loc + "` | " + tags + " |")
+                         + _md(f["title"]) + " | `" + loc + "` | " + tags + " |")
         lines.append("")
         for f in rep.get("findings", []):
             if f["severity"] in ("critical", "high"):
-                lines += ["#### " + f["title"], "", f.get("detail") or ""]
+                lines += ["#### " + _md(f["title"]), "", _md(f.get("detail") or "")]
                 if f.get("fix"):
                     lines += ["", "> **Remediation:** " + f["fix"]]
                 lines.append("")
@@ -97,7 +113,7 @@ def report_to_json(reports: List[Dict[str, Any]]) -> str:
     def scrub(obj: Any) -> Any:
         if isinstance(obj, dict):
             return {k: scrub(v) for k, v in obj.items() if k != "hexdump"}
-        if isinstance(obj, list):
+        if isinstance(obj, (list, tuple)):
             return [scrub(x) for x in obj]
         if isinstance(obj, (str, int, float, bool)) or obj is None:
             return obj
@@ -107,7 +123,7 @@ def report_to_json(reports: List[Dict[str, Any]]) -> str:
         "ethics": "Static analysis only; data was never deserialized.",
         "reports": scrub(reports),
     }
-    return json.dumps(payload, indent=2, default=str)
+    return json.dumps(payload, indent=2, default=str, ensure_ascii=False)
 
 def report_to_csv(reports: List[Dict[str, Any]]) -> str:
     buf = io.StringIO()
@@ -149,7 +165,7 @@ def report_to_sarif(reports: List[Dict[str, Any]]) -> str:
                 }
             loc_uri = f.get("location") or (rep.get("label") if rep.get("kind") == "blob" else rep.get("root")) or "blob"
             # Prefer relative-looking paths as file:// or just path
-            physical: Dict[str, Any] = {"artifactLocation": {"uri": loc_uri.replace("\\", "/")}}
+            physical: Dict[str, Any] = {"artifactLocation": {"uri": quote(loc_uri.replace("\\", "/"))}}
             if f.get("line"):
                 physical["region"] = {"startLine": int(f["line"])}
             results.append({
@@ -185,6 +201,33 @@ def report_to_sarif(reports: List[Dict[str, Any]]) -> str:
     }
     return json.dumps(doc, indent=2)
 
+def report_to_html(reports: List[Dict[str, Any]]) -> str:
+    """Self-contained page; everything from the payload is escaped."""
+    parts = []
+    for rep in reports:
+        g = rep["grade"]
+        name = str(rep.get("label") or rep.get("root") or "")
+        parts.append(f"<h2>{html.escape(plain(name))}</h2>")
+        what = [("Format", rep.get("format_name", ""), f"{rep.get('size', 0):,} bytes")] if rep.get("kind") == "blob" else [("Files", rep.get("files_scanned", 0), "scanned")]
+        parts.append(html_tiles([("Grade", "none" if g["score"] is None else g["grade"], "nothing could be judged" if g["score"] is None else f"{g['score']} of 100")]
+                                + what + [(s.capitalize(), g["counts"].get(s, 0), "") for s in ("critical", "high", "medium", "low")]))
+        lines = list(rep.get("notes", []))
+        if rep.get("layers"):
+            lines.append("Layers: " + " → ".join(lay["layer"] for lay in rep["layers"]))
+        if rep.get("sha256"):
+            lines.append("SHA-256: " + rep["sha256"])
+        parts += [f"<p>{html.escape(plain(x))}</p>" for x in lines]
+        rows = []
+        for f in rep.get("findings", []):
+            where = (f["location"] + (f":{f['line']}" if f["line"] else "")) or f["format"]
+            rows.append([(html_chip(f["severity"].upper(), f["severity"]), ""), f["rule"], f["title"], where, f["detail"], f["evidence"], f["fix"], " ".join(f["cwe"] + f["mitre"])])
+        parts.append(html_table(["Severity", "Rule", "Finding", "Where", "Detail", "Evidence", "Fix", "CWE / ATT&CK"], rows, True) if rows else "<p>No findings</p>")
+        if rep.get("accepted"):
+            parts.append("<h2>Accepted, not counted</h2>" + html_table(["Rule", "Finding", "Where", "Reason", "Until"],
+                         [[f["rule"], f["title"], f["location"] or f["evidence"], e["reason"], e.get("expires") or "–"] for f, e in rep["accepted"]]))
+    return html_page("OSerial", __version__, f"{__author__} · {__website__}", "Deserialization audit",
+                     [("Generated", stamp()), ("Reports", len(reports))], html_search("Filter by rule, file or text…") + "".join(parts), "Static analysis only — data was never deserialized.")
+
 _EXPORTERS = {
     "txt":   (report_to_txt,   ".txt"),
     "md":    (report_to_md,    ".md"),
@@ -192,7 +235,12 @@ _EXPORTERS = {
     "json":  (report_to_json,  ".json"),
     "csv":   (report_to_csv,   ".csv"),
     "sarif": (report_to_sarif, ".sarif"),
+    "html":  (report_to_html,  ".html"),
 }
+
+def format_for(name: str) -> str:
+    """The format a file name asks for, or txt."""
+    return next((k for k, (_, ext) in _EXPORTERS.items() if name.lower().endswith(ext) or ext == ".html" and name.lower().endswith(".htm")), "txt")
 
 def format_report(reports: List[Dict[str, Any]], fmt: str) -> str:
     fn = _EXPORTERS.get(fmt, _EXPORTERS["txt"])[0]

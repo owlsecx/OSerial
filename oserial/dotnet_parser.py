@@ -25,6 +25,10 @@ _BF_REC = {
     17: "ArraySingleString", 21: "MethodCall", 22: "MethodReturn",
 }
 
+def _names_type(text: str, name: str) -> bool:
+    """The full type name, not one that only begins like it."""
+    return re.search(r"(?<![\w.])" + re.escape(name) + r"(?![\w])", text) is not None
+
 def analyze_dotnet_bf(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     libraries: List[str] = []
@@ -76,13 +80,14 @@ def analyze_dotnet_bf(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
     except Exception as e:  # noqa: BLE001
         notes.append(type(e).__name__ + ": " + str(e)[:120])
 
-    if not class_names:
-        for s in ascii_strings(data, minimum=8):
-            if s.startswith("System.") or s.startswith("Microsoft."):
-                class_names.append(s)
+    # the walk ends at the first record it cannot skip; type names are plain text behind it too
+    raw = [m.decode("ascii") for m in re.findall(rb"(?:System|Microsoft)\.[A-Za-z][\w.+`]+", data)]
+    class_names = list(dict.fromkeys(class_names + raw))
 
+    if not records:
+        return [], {"ok": False, "why": "no BinaryFormatter record"}
     meta = {
-        "ok": bool(records) or data[:1] == b"\x00",
+        "ok": True,
         "records": records[:100], "classes": class_names[:100],
         "libraries": libraries[:50], "strings": strings[:100], "notes": notes,
     }
@@ -96,7 +101,7 @@ def analyze_dotnet_bf(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
     ))
     for frag, family, sev in DOTNET_GADGETS:
         for cn in class_names + strings + libraries:
-            if frag in cn:
+            if _names_type(cn, frag):
                 findings.append(finding(
                     "blob", "dotnet-gadget", sev,
                     ".NET gadget: " + family,
@@ -131,7 +136,7 @@ def analyze_dotnet_soap(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, An
     ))
     for frag, family, sev in DOTNET_GADGETS:
         for t in types:
-            if frag.split(".")[-1] in t or frag in t:
+            if t == frag.split(".")[-1] or _names_type(t, frag):
                 findings.append(finding(
                     "blob", "dotnet-gadget", sev, ".NET SOAP gadget: " + family,
                     "Type '" + t + "' matches " + family + ".",
@@ -152,13 +157,11 @@ def analyze_viewstate(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
             pass
 
     meta: Dict[str, Any] = {"ok": False, "decoded_size": len(raw)}
-    if raw[:2] != b"\xff\x01" and raw[:1] != b"\xff":
+    if raw[:2] != b"\xff\x01":
         # Still treat as possible LosFormatter if ASCII strings look like .NET types
         strings = ascii_strings(raw)
         if not any("System." in s for s in strings):
-            findings.append(finding("blob", "viewstate-maybe", "info",
-                                    "Does not look like a classic ViewState frame",
-                                    "Missing FF 01 preamble.", fmt="viewstate"))
+            meta["why"] = "no ViewState frame (FF 01 is missing)"
             return findings, meta
 
     meta["ok"] = True
@@ -180,7 +183,7 @@ def analyze_viewstate(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
     matched = False
     for frag, family, sev in DOTNET_GADGETS:
         for s in strings:
-            if frag in s or frag.split(".")[-1] in s:
+            if _names_type(s, frag):
                 matched = True
                 findings.append(finding(
                     "blob", "viewstate-gadget", "critical",

@@ -5,12 +5,13 @@ from typing import Any, Dict, List
 import sys
 
 from .identity_constants import __author__, __edition__, __version__, __website__
-from .blob_orchestrator import analyze_blob, load_blob_input
+from .blob_orchestrator import analyze_blob, blob_size, load_blob_input
 from .colour_design_system import C, color
 from .config import CONFIG, _CONFIG_FILE, _DEFAULT_CONFIG, save_config
 from .demo_selftest import run_demo
 from .exports import report_to_txt
 from .finding_model import REFS, SEVERITIES, _SEV_RANK, sev_label
+from .format_detection import FORMATS
 from .renderers import render_blob_report, render_scan_report
 from .save_clipboard import _safe_name, offer_clipboard, offer_export
 from .source_sink_scanner import list_rules, scan_tree
@@ -34,13 +35,15 @@ def module_blob_file() -> None:
     path = ask("Path to blob file")
     if not path:
         err("No path given."); return
-    fmt = ask("Format hint (auto/java/pickle/php/dotnet-bf/viewstate/ruby/yaml/node/json-poly)", "auto")
+    fmt = ask("Format hint (auto/java/pickle/php/dotnet-bf/viewstate/ruby/yaml/node/json-poly)", "auto").lower()
+    if fmt != "auto" and fmt not in FORMATS:
+        err("Unknown format: " + fmt); return
     try:
         data = load_blob_input(path=path)
-    except (OSError, ValueError, FileNotFoundError) as e:
+    except (OSError, ValueError) as e:
         err(str(e)); return
     with Spinner("analyzing blob"):
-        rep = analyze_blob(data, label=path, fmt_hint=fmt or "auto")
+        rep = analyze_blob(data, label=path, fmt_hint=fmt, size=blob_size(path))
     _remember(rep)
     render_blob_report(rep)
     offer_export([rep], label=_safe_name(Path(path).name))
@@ -55,14 +58,11 @@ def module_blob_paste() -> None:
     print()
     hint("End with a single line containing only END")
     buf: List[str] = []
-    try:
-        while True:
-            line = input()
-            if line.strip() == "END":
-                break
-            buf.append(line)
-    except EOFError:
-        pass
+    while True:
+        line = input()
+        if line.strip() == "END":
+            break
+        buf.append(line)
     text = "\n".join(buf).strip()
     if not text:
         err("No input."); return
@@ -90,11 +90,13 @@ def module_scan() -> None:
         rep = scan_tree(path)
     _remember(rep)
     render_scan_report(rep)
+    if rep.get("error"):
+        return
     offer_export([rep], label=_safe_name(Path(path).name or "scan"))
     offer_clipboard(report_to_txt([rep]))
 
 def module_demo() -> None:
-    reps = run_demo(keep=False)
+    reps, _ = run_demo(keep=False)
     _remember_many(reps)
     offer_export(reps, label="demo")
 
@@ -104,11 +106,11 @@ def module_list_rules() -> None:
     for r in list_rules():
         rows.append([
             sev_label(r["severity"]),
-            color(r["id"][:30], C.CYAN),
-            color(",".join(r["langs"])[:16], C.DIM),
-            color(r["title"][:40], C.WHITE),
+            color(r["id"], C.CYAN),
+            color(",".join(r["langs"]), C.DIM),
+            color(r["title"], C.WHITE),
         ])
-    table(["Severity", "Rule ID", "Langs", "Title"], rows, max_col=40)
+    table(["Severity", "Rule ID", "Langs", "Title"], rows, max_col=60)
     info("Total rules: " + str(len(rows)))
 
 def module_last_export() -> None:
@@ -122,7 +124,7 @@ def module_settings() -> None:
         print_header("Settings")
         keys = list(_DEFAULT_CONFIG)
         for i, k in enumerate(keys, 1):
-            print(f"  {color(f'[{i}]', C.GREEN)}  {k:<16} {color(str(CONFIG[k])[:60], C.CYAN)}")
+            print(f"  {color(f'[{i}]', C.GREEN)}  {k:<16} {color(str(CONFIG[k]), C.CYAN)}")
         print(f"  {color('[R]', C.YELLOW)}  Reset defaults")
         print(f"  {color('[B]', C.RED)}  Back")
         ch = ask("Choose").upper()
@@ -144,8 +146,8 @@ def module_settings() -> None:
                     nv: Any = float(v)
                 elif isinstance(cur, int):
                     nv = int(v)
-                    if nv < 0:
-                        raise ValueError("must be ≥ 0")
+                    if nv < 1:
+                        raise ValueError("must be ≥ 1")
                 else:
                     nv = v
                 CONFIG[k] = nv

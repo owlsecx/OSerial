@@ -5,6 +5,7 @@ import re
 
 from .byte_helpers import safe_text
 from .finding_model import finding
+from .format_detection import unescape_json
 from .knowledge_base import JAVA_GADGETS, JSON_POLY_DANGEROUS, JSON_POLY_RULES, YAML_TAG_RULES
 
 # ═══════════════════════════════════════════════════════════════
@@ -15,6 +16,11 @@ from .knowledge_base import JAVA_GADGETS, JSON_POLY_DANGEROUS, JSON_POLY_RULES, 
 def analyze_yaml(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     text = data.decode("utf-8", errors="replace")
+    # the long spelling of the same tag, and tags renamed by the document
+    text = re.sub(r"!<tag:yaml\.org,2002:([^>\s]+)>", r"!!\1", text)
+    text = re.sub(r"!<!?(ruby/[^>\s]+)>|!<tag:ruby\.yaml\.org,2002:([^>\s]+)>", lambda m: "!" + (m.group(1) or "ruby/" + m.group(2)), text)
+    for handle, prefix in re.findall(r"(?m)^%TAG\s+(!\S*)\s+tag:yaml\.org,2002:(\S*)", text):
+        text = re.sub(re.escape(handle) + r"(?=\w)", lambda m: "!!" + prefix, text)
     hits: List[Dict[str, str]] = []
     for rx, lang, sev, desc in YAML_TAG_RULES:
         for m in re.finditer(rx, text):
@@ -49,20 +55,27 @@ def analyze_yaml(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
             refs=["pyyaml", "snakeyaml", "rubygad"],
             cwe=["CWE-502", "CWE-94"], mitre=["T1059"],
         ))
-    # Extra: look for classic python/object/apply:os.system pattern
-    if re.search(r"os\.system|subprocess|Popen|eval\s*\(", text):
+    if hits and re.search(r"\bos\.system\b|\bsubprocess\b|\bPopen\b|\beval\b|ProcessBuilder", text):
         findings.append(finding(
             "blob", "yaml-payload", "critical",
             "YAML appears to embed an OS-command payload",
-            "Document references os.system / subprocess / eval near unsafe tags.",
+            "Document references os.system / subprocess / eval next to unsafe tags.",
             evidence=safe_text(data, 160), fmt="yaml",
             refs=["pyyaml"], cwe=["CWE-502", "CWE-78"],
         ))
     return findings, meta
 
+def analyze_json(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    return [finding("blob", "json-plain", "info", "JSON without type hints",
+                    "No @type, @class, $type or py/ field: a parser builds only plain values.", fmt="json")], {"ok": True}
+
+def _is_class(h: Dict[str, str]) -> bool:
+    t = h.get("type") or ""
+    return h["lang"] in ("python", "node") or "://" not in t and re.search(r"\w\.\w", t) is not None
+
 def analyze_json_poly(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
-    text = data.decode("utf-8", errors="replace")
+    text = unescape_json(data).decode("utf-8", errors="replace")
     hits = []
     for rx, lang, sev, desc in JSON_POLY_RULES:
         for m in re.finditer(rx, text):
@@ -70,7 +83,7 @@ def analyze_json_poly(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
                          "lang": lang, "severity": sev, "desc": desc})
     meta = {"ok": True, "hits": hits[:50]}
     findings.append(finding(
-        "blob", "json-poly", "medium",
+        "blob", "json-poly", "medium" if any(_is_class(h) for h in hits) else "info",
         "JSON with polymorphic type hints detected",
         str(len(hits)) + " type-hint field(s) — Fastjson / Jackson / Json.NET / jsonpickle may auto-instantiate.",
         fix="Disable polymorphic typing (Jackson: ObjectMapper.deactivateDefaultTyping; Json.NET: TypeNameHandling.None; jsonpickle: unpickler safe mode).",
@@ -78,12 +91,11 @@ def analyze_json_poly(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
         cwe=["CWE-502"], mitre=["T1190"],
     ))
     for h in hits:
-        sev = h["severity"]
+        # "@type": "Person" is how JSON-LD names a thing, no class of a program
+        sev = h["severity"] if _is_class(h) else "info"
         t = h.get("type") or ""
-        for d in JSON_POLY_DANGEROUS:
-            if d.lower() in (t + h["match"]).lower():
-                sev = "critical"
-                break
+        if any(re.search(r"(?<![A-Za-z])" + re.escape(d) + r"(?![A-Za-z])", t + h["match"]) for d in JSON_POLY_DANGEROUS):
+            sev = "critical"
         findings.append(finding(
             "blob", "json-type", sev,
             "Polymorphic type (" + h["lang"] + "): " + h["desc"],
@@ -95,7 +107,7 @@ def analyze_json_poly(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
 
 def analyze_node(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
-    text = data.decode("utf-8", errors="replace")
+    text = unescape_json(data).decode("utf-8", errors="replace")
     meta = {"ok": "_$$ND_FUNC$$_" in text}
     findings.append(finding(
         "blob", "node-serialize", "critical",
@@ -138,7 +150,7 @@ def analyze_java_xml(data: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]
         ))
     for frag, family, sev in JAVA_GADGETS[:20]:
         short = frag.split(".")[-1]
-        if short in text or frag in text:
+        if re.search(r"\b" + short + r"\b", text):
             findings.append(finding(
                 "blob", "java-xml-gadget", sev, "Java XML gadget reference: " + family,
                 "Document mentions '" + short + "'.", evidence=short, fmt="java-xml",

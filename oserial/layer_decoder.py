@@ -3,8 +3,6 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 import base64
 import binascii
-import gzip
-import io
 import re
 import urllib.parse
 import zlib
@@ -27,6 +25,10 @@ def _try_b64(data: bytes) -> Optional[Tuple[str, bytes]]:
     if len(s) < 8:
         return None
     compact = re.sub(rb"\s+", b"", s)
+    # wrapped lines have one length, words of a sentence have not
+    lines = s.split()
+    if len(lines) > 1 and (len({len(x) for x in lines[:-1]}) != 1 or len(lines[-1]) > len(lines[0]) or len(lines[0]) < 32):
+        return None
     if _B64_RE.match(s) and not _HEX_RE.match(s):
         pad = compact + b"=" * (-len(compact) % 4)
         try:
@@ -70,28 +72,30 @@ def _try_url(data: bytes) -> Optional[Tuple[str, bytes]]:
         return None
     return None
 
-def _try_gzip(data: bytes, limit: int) -> Optional[Tuple[str, bytes]]:
-    if data[:2] != b"\x1f\x8b":
-        return None
+def _inflate(name: str, data: bytes, limit: int, wbits: int) -> Optional[Tuple[str, bytes]]:
+    """Everything that can be unpacked; a "+" marks that more would follow."""
+    out, rest = b"", data
     try:
-        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        out = d.decompress(data, limit)
-        return ("gzip", out)
+        while rest and len(out) <= limit:
+            d = zlib.decompressobj(wbits)
+            out += d.decompress(rest, limit + 1 - len(out))
+            if not d.eof:
+                name += "+"
+                break
+            rest = d.unused_data if name == "gzip" and d.unused_data[:2] == b"\x1f\x8b" else b""
     except zlib.error:
-        try:
-            with gzip.GzipFile(fileobj=io.BytesIO(data)) as g:
-                return ("gzip", g.read(limit))
-        except (OSError, EOFError):
+        if not out:
             return None
+        name += "+"
+    return (name, out)
+
+def _try_gzip(data: bytes, limit: int) -> Optional[Tuple[str, bytes]]:
+    return _inflate("gzip", data, limit, 16 + zlib.MAX_WBITS) if data[:2] == b"\x1f\x8b" else None
 
 def _try_zlib(data: bytes, limit: int) -> Optional[Tuple[str, bytes]]:
     if len(data) < 3 or data[0] != 0x78 or data[1] not in (0x01, 0x5E, 0x9C, 0xDA):
         return None
-    try:
-        d = zlib.decompressobj()
-        return ("zlib", d.decompress(data, limit))
-    except zlib.error:
-        return None
+    return _inflate("zlib", data, limit, zlib.MAX_WBITS)
 
 def unwrap_layers(data: bytes, max_layers: Optional[int] = None,
                   limit: Optional[int] = None) -> Tuple[bytes, List[Dict[str, Any]]]:
@@ -110,6 +114,6 @@ def unwrap_layers(data: bytes, max_layers: Optional[int] = None,
         name, out = step
         if not out or out == cur:
             break
-        layers.append({"layer": name, "in_size": len(cur), "out_size": len(out)})
+        layers.append({"layer": name.rstrip("+"), "in_size": len(cur), "out_size": len(out[:limit]), "cut": name.endswith("+") or len(out) > limit})
         cur = out[:limit]
     return cur, layers
